@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import IOKit
 
 private let trackpadFrames = GestureFrameInbox()
 
@@ -55,6 +56,12 @@ final class TrackpadMonitor: ObservableObject {
     /// Tries again while a trackpad is slow to come back, as after waking.
     private var trackpadWait = TrackpadWait()
     private var trackpadRetry: DispatchWorkItem?
+    /// Gestures are wanted, but no trackpad answered; one that's connected later starts them.
+    private var missingTrackpad = false
+    private lazy var trackpadWatcher = TrackpadWatcher { [weak self] in self?.trackpadsChanged() }
+    private var trackpadSettle: DispatchWorkItem?
+    /// Connecting posts several changes, and a new trackpad needs a moment.
+    private static let trackpadSettleTime = 0.5
     private var brightnessPreparationGeneration: UInt64 = 0
     private var brightnessPreparationStarted = false
     private var brightnessBaseline: (value: Float, target: String)?
@@ -224,7 +231,9 @@ final class TrackpadMonitor: ObservableObject {
                 DispatchQueue.main.async { TrackpadMonitor.shared.drainFrames() }
             }
         }
+        trackpadWatcher.start()
         let deviceCount = MTBridge_Start(generation)
+        missingTrackpad = deviceCount == 0
         guard deviceCount > 0 else {
             removeEventTap()
             MTBridge_Stop()
@@ -263,9 +272,28 @@ final class TrackpadMonitor: ObservableObject {
 
     func restart(reason: String = "restart") { stop(reason: reason); start() }
 
+    /// A trackpad was connected or removed. Listen to the ones present now: a new
+    /// one would otherwise stay unheard, and one taken away mid-touch would keep
+    /// the others waiting for a lift that never comes.
+    private func trackpadsChanged() {
+        // Noted even while stopped, so the next start (after waking, say) looks afresh.
+        MTBridge_DevicesChanged()
+        trackpadSettle?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            // A start in the meantime may have looked too early.
+            MTBridge_DevicesChanged()
+            guard self.settings.isEnabled, self.isRunning || self.missingTrackpad else { return }
+            self.restart(reason: "a trackpad was connected or removed")
+        }
+        trackpadSettle = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.trackpadSettleTime, execute: work)
+    }
+
     func stop(reason: String = "requested") {
         if isRunning || eventTap != nil || freezeTap != nil { KinaraLog.info(.monitor, "Stopping: \(reason)") }
         isRunning = false
+        missingTrackpad = false
         disarm()
         accessTimer?.invalidate()
         accessTimer = nil
@@ -1528,6 +1556,55 @@ final class TrackpadMonitor: ObservableObject {
         if phase.contains(.changed) { return .changed }
         if phase.contains(.stationary) { return .stationary }
         return .none
+    }
+}
+
+/// Hears from IOKit when a multitouch device appears or goes away. Event-driven:
+/// nothing runs in between. Lives as long as the monitor that owns it.
+private final class TrackpadWatcher {
+    /// What MultitouchSupport's own device list is made of.
+    private static let deviceClass = "AppleMultitouchDevice"
+    private let onChange: () -> Void
+    private var port: IONotificationPortRef?
+    private var iterators: [io_iterator_t] = []
+
+    init(onChange: @escaping () -> Void) { self.onChange = onChange }
+
+    deinit {
+        iterators.forEach { IOObjectRelease($0) }
+        if let port { IONotificationPortDestroy(port) }
+    }
+
+    /// Changes arrive on main. Only the first call does anything.
+    func start() {
+        guard port == nil, let port = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        self.port = port
+        IONotificationPortSetDispatchQueue(port, .main)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        for event in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            var iterator: io_iterator_t = 0
+            let result = IOServiceAddMatchingNotification(port, event, IOServiceMatching(Self.deviceClass), { context, iterator in
+                guard let context, TrackpadWatcher.drain(iterator) else { return }
+                Unmanaged<TrackpadWatcher>.fromOpaque(context).takeUnretainedValue().onChange()
+            }, context, &iterator)
+            guard result == KERN_SUCCESS else {
+                KinaraLog.warning(.monitor, "Can't tell when a trackpad is connected or removed (\(result))")
+                continue
+            }
+            iterators.append(iterator)
+            // Emptying it arms the notification; the devices already here aren't news.
+            _ = Self.drain(iterator)
+        }
+    }
+
+    /// Whether there was anything in it.
+    private static func drain(_ iterator: io_iterator_t) -> Bool {
+        var found = false
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            IOObjectRelease(service)
+            found = true
+        }
+        return found
     }
 }
 

@@ -256,6 +256,11 @@ final class MixerModel: ObservableObject {
     private var heardFrom: Set<String> = []
     /// The last mix sent to the engine per app; nil means "untouched".
     private var sent: [String: AppMix] = [:]
+    /// Apps the engine let go of on its own, until their mix is back in place.
+    private var lost: Set<String> = []
+    /// The tap engine's `requestMix`; tests pass their own.
+    typealias Engine = (_ mix: AppMix, _ id: String, _ maximumGain: Float, _ completion: @escaping (AppVolumeResult) -> Void) -> Void
+    private let engine: Engine
     private var monitor: MixerProcessMonitor?
     private var deviceListeners: [MixerPropertyListener] = []
     private var panelVisible = false
@@ -267,7 +272,10 @@ final class MixerModel: ObservableObject {
     static var log: ((String) -> Void)?
     private var saveScheduled = false
 
-    init(defaults: UserDefaults = .standard, preview: Bool = false) {
+    init(defaults: UserDefaults = .standard, preview: Bool = false, engine: @escaping Engine = {
+        AppVolumeController.shared.requestMix($0, for: $1, maximumGain: $2, completion: $3)
+    }) {
+        self.engine = engine
         self.defaults = defaults
         self.preview = preview
         defaults.register(defaults: [Keys.showInMenu: true, Keys.duck: false, Keys.duckLevel: 0.3, Keys.boost: false, Keys.others: false])
@@ -287,6 +295,7 @@ final class MixerModel: ObservableObject {
     func start() {
         guard Self.isSupported, !preview else { return }
         permission = MixerPermission.status
+        AppVolumeController.shared.onDropped = { [weak self] in self?.engineDropped($0) }
         refreshDevices()
         updateMonitoring()
     }
@@ -398,6 +407,7 @@ final class MixerModel: ObservableObject {
             channelsByID[id] = nil
             // The engine drops a tap by itself once the app's processes are gone.
             sent[id] = nil
+            lost.remove(id)
         }
         for (id, group) in visible {
             let channel = channelsByID[id] ?? MixerChannel(id: id, name: group.app.name, icon: group.app.icon, settings: stored[id] ?? MixerChannelSettings())
@@ -486,11 +496,12 @@ final class MixerModel: ObservableObject {
         channel.volume = min(max(volume.isFinite ? volume : 1, 0), 1)
         if channel.volume > 0, channel.isMuted { channel.isMuted = false }
         let decision = decide(channel)
-        AppVolumeController.shared.requestMix(decision.mix, for: id, maximumGain: maxVolume) { [weak self] result in
+        engine(decision.mix, id, maxVolume) { [weak self] result in
             guard let self else { return }
             switch result {
             case .applied:
                 sent[id] = decision.mix
+                lost.remove(id)
                 remember(channel)
                 completion(.applied(channel.volume))
             case let .failed(message):
@@ -602,10 +613,11 @@ final class MixerModel: ObservableObject {
         guard userInitiated || permission == .authorized else { return }
         let id = channel.id
         sent[id] = decision.mix
-        AppVolumeController.shared.requestMix(decision.mix, for: id, maximumGain: maxVolume) { [weak self, weak channel] result in
+        engine(decision.mix, id, maxVolume) { [weak self, weak channel] result in
             guard let self, let channel else { return }
             switch result {
             case .applied:
+                lost.remove(id)
                 if channel.problem != nil { channel.problem = nil }
             case let .failed(message):
                 if sent[id] == decision.mix { sent[id] = nil }
@@ -613,6 +625,24 @@ final class MixerModel: ObservableObject {
                 channel.problem = message.contains("isn't playing") ? nil : message
             case .cancelled: break
             }
+        }
+    }
+
+    /// The engine had to let go of these apps, so they play at full level on
+    /// their normal path, whatever their faders say. Put their mixes back.
+    func engineDropped(_ ids: Set<String>) {
+        Self.log?("Lost the mix for \(ids.sorted().joined(separator: ", ")); putting it back")
+        for id in ids { sent[id] = nil }
+        lost.formUnion(ids)
+        restoreLost()
+    }
+
+    /// Without an output this fails, and the next output change tries again.
+    /// Access isn't in question: these apps already had a mix.
+    func restoreLost() {
+        for id in lost {
+            guard let channel = channelsByID[id], !decide(channel).mix.isNeutral else { lost.remove(id); continue }
+            apply(channel, userInitiated: true)
         }
     }
 
@@ -653,6 +683,7 @@ final class MixerModel: ObservableObject {
         let defaultID = MixerHAL.defaultOutputID()
         let name = list.first { $0.id == defaultID }?.name ?? ""
         if name != defaultDeviceName { defaultDeviceName = name }
+        if defaultID != AudioObjectID(kAudioObjectUnknown) { restoreLost() }
     }
 
     func device(uid: String?) -> MixerOutputDevice? { uid.flatMap { uid in devices.first { $0.uid == uid } } }

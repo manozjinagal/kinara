@@ -68,6 +68,11 @@ final class AppVolumeController {
     private var listeners: [Listener] = []
     private var processRefreshScheduled = false
 
+    /// Called on main with apps whose tap Kinara had to let go of without being
+    /// asked to (an output vanished, say), so they play at their normal level
+    /// again. Set and called on main only.
+    var onDropped: ((Set<String>) -> Void)?
+
     private init() {}
 
     /// Cheap, lock-protected snapshot. 1.0 when the app is not tapped.
@@ -131,6 +136,12 @@ final class AppVolumeController {
 
     // MARK: Pure rules (covered by Tests/app_volume_regressions.swift)
 
+    /// Apps that lost their tap, leaving out the one a request was about: its
+    /// own result already says what happened.
+    static func dropped(before: Set<String>, after: Set<String>, requested: String? = nil) -> Set<String> {
+        before.subtracting(after).filter { $0 != requested }
+    }
+
     /// nil for NaN; infinities clamp like any other out-of-range value.
     static func clampedGain(_ value: Float, maximum: Float = 1) -> Float? {
         value.isNaN ? nil : min(max(1, min(maximum, boostLimit)), max(0, value))
@@ -174,9 +185,18 @@ final class AppVolumeController {
         // Anything still pending was requested after the reset, so it runs after it.
         if reset, #available(macOS 14.2, *) { tearDownAll() }
         guard let request else { return }
+        let before = Set(taps.keys)
         finish(request, with: apply(request))
+        reportDropped(since: before, requested: request.bundleID)
         // Yield to queued HAL notifications between writes during long gestures.
         worker.async { [weak self] in self?.drainNext() }
+    }
+
+    /// Worker only.
+    private func reportDropped(since before: Set<String>, requested: String? = nil) {
+        let dropped = Self.dropped(before: before, after: Set(taps.keys), requested: requested)
+        guard !dropped.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in self?.onDropped?(dropped) }
     }
 
     private func finish(_ request: Request, with result: AppVolumeResult) {
@@ -507,6 +527,8 @@ final class AppVolumeController {
     /// Delivered on the worker, serialized with requests.
     private func systemChanged(_ selector: AudioObjectPropertySelector) {
         guard #available(macOS 14.2, *), !taps.isEmpty else { return }
+        let before = Set(taps.keys)
+        defer { reportDropped(since: before) }
         switch selector {
         case kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDevices: outputsChanged()
         case kAudioHardwarePropertyServiceRestarted:
@@ -519,7 +541,9 @@ final class AppVolumeController {
             worker.async { [weak self] in
                 guard let self else { return }
                 self.processRefreshScheduled = false
+                let before = Set(self.taps.keys)
                 self.refreshTappedProcesses()
+                self.reportDropped(since: before)
             }
         }
     }

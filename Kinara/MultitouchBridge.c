@@ -59,6 +59,7 @@ static MTFrameCallback g_frameCallback;
 static MTDeviceStartFn g_startDevice;
 static MTDeviceStopFn g_stopDevice;
 static MTDeviceRef g_lastTouchedDevice;
+static int g_devicesChanged; // Main thread only.
 
 static void mt_callback(MTDeviceRef device, MTContact *contacts, int32_t count,
                         double timestamp, int32_t frame) {
@@ -209,8 +210,16 @@ static int start_devices(uint64_t generation) {
     return started;
 }
 
+void MTBridge_DevicesChanged(void) { g_devicesChanged = 1; }
+
 int MTBridge_Start(uint64_t generation) {
     if (!load_framework()) return 0;
+    // The devices in hand can all still start while a new one is missing from
+    // them, so a change can't be noticed below: it has to be announced.
+    if (g_devicesChanged && !g_running) {
+        g_devicesChanged = 0;
+        forget_devices();
+    }
     if (!g_deviceList && load_devices() == 0) return 0;
     int started = start_devices(generation);
     if (started == 0) {

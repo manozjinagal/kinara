@@ -20,6 +20,9 @@ void MTBridge_SetFrameCallback(MTFrameCallback callback);
 // Returns the number of successfully started devices (zero means unavailable).
 int MTBridge_Start(uint64_t generation);
 void MTBridge_Stop(void);
+// A trackpad was connected or removed: the next start asks macOS for the ones
+// present then, instead of reusing the devices in hand. Main thread only.
+void MTBridge_DevicesChanged(void);
 // Fires one actuator waveform on the trackpad last touched (or the first one
 // that opens). Returns 1 on success, 0 if unavailable. Main thread only.
 int MTBridge_Actuate(int32_t actuationID, float unknown1, float unknown2);
